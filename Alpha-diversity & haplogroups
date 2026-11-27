@@ -1,0 +1,65 @@
+# =====================================================================
+# Alpha diversity vs mtDNA haplogroup 
+# Shannon and observed richness per person, then a linear model:
+#   alpha ~ age + BMI + antibiotics + site (fixed) + haplogroup
+# The haplogroup test is an overall F-test (drop-one: does adding haplogroup help?).
+# UNFILTERED version: uses ALL taxa (no 10% prevalence filter), so richness counts rare taxa too.
+# Needs: species_t_all, genus_t_all (people as rows; a general_sample_id column is fine),
+#        and the metadata you used for the PERMANOVA (maaslin_metadata_filtered has Haplogroup_group,
+#        age, BMI, antibiotics, site; only its rows/columns are used, the taxa tables are the unfiltered ones).
+# Richness depends on sequencing depth, so check the depth note printed at the end.
+# =====================================================================
+library(vegan)
+library(ggplot2)
+
+to_counts <- function(df) {
+  df <- as.data.frame(df)
+  if ("general_sample_id" %in% names(df)) { rownames(df) <- df$general_sample_id; df$general_sample_id <- NULL }
+  as.matrix(df)
+}
+vars <- c("demographic_age", "anthropometric_bmi", "antibiotics_collapsed", "general_site", "Haplogroup_group")
+
+run_alpha <- function(counts, meta, label) {
+  ids <- intersect(rownames(counts), rownames(meta))
+  counts <- as.matrix(counts[ids, ]); meta <- meta[ids, ]
+  keep <- rowSums(counts) > 0 & complete.cases(meta[, vars])
+  counts <- counts[keep, ]; meta <- meta[keep, ]
+  meta$Haplogroup_group <- factor(meta$Haplogroup_group)
+  meta$general_site <- factor(meta$general_site)
+  d <- data.frame(Shannon = diversity(counts, "shannon"), Richness = rowSums(counts > 0), meta[, vars])
+  out <- list(); long <- list()
+  for (m in c("Shannon", "Richness")) {
+    fit <- lm(reformulate(vars, m), data = d)
+    a <- drop1(fit, test = "F")["Haplogroup_group", ]
+    r2 <- a$`Sum of Sq` / sum(anova(fit)$`Sum Sq`)                  # share of variance (partial, vs total)
+    out[[m]] <- data.frame(level = label, measure = m, n = nrow(d), haplogroup_df = a$Df,
+                           F = a$`F value`, p = a$`Pr(>F)`, R2_pct = 100 * r2)
+    long[[m]] <- data.frame(level = label, measure = m, value = d[[m]], haplogroup = d$Haplogroup_group)
+  }
+  list(res = do.call(rbind, out), long = do.call(rbind, long))
+}
+
+r <- list(run_alpha(to_counts(species_t_all), maaslin_metadata_filtered, "Species"),
+          run_alpha(to_counts(genus_t_all),   maaslin_genus_metadata_filtered, "Genus"))
+res  <- do.call(rbind, lapply(r, `[[`, "res"));  rownames(res) <- NULL
+long <- do.call(rbind, lapply(r, `[[`, "long"))
+res$p_BH <- p.adjust(res$p, "BH")                                  # 4 tests
+print(res, digits = 3)
+write.csv(res, "alpha_diversity_haplogroup_unfiltered_results.csv", row.names = FALSE)
+
+# ---- figure: boxplots by haplogroup ----
+long$level <- factor(long$level, levels = c("Species", "Genus"))
+p <- ggplot(long, aes(haplogroup, value)) +
+  geom_boxplot(fill = "grey85", colour = "grey30", outlier.size = 0.6, linewidth = 0.35) +
+  facet_grid(measure ~ level, scales = "free_y") +
+  labs(x = "mtDNA haplogroup", y = NULL,
+       caption = "Boxes: median and interquartile range. Tests are adjusted for age, BMI, antibiotics and site (see table).") +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank(), panel.grid.major.x = element_blank(),
+        strip.text = element_text(face = "bold"),
+        plot.caption = element_text(hjust = 0, colour = "grey30", size = 8), plot.caption.position = "plot")
+ggsave("alpha_diversity_haplogroup_unfiltered.png", p, width = 8, height = 5, dpi = 300, bg = "white")
+ggsave("alpha_diversity_haplogroup_unfiltered.pdf", p, width = 8, height = 5, bg = "white")
+cat("Taxa kept: species", ncol(to_counts(species_t_all)), "| genus", ncol(to_counts(genus_t_all)), "\n")
+cat("Median reads per person (if counts are raw reads):", median(rowSums(to_counts(species_t_all))), "\n")
+cat("Saved alpha_diversity_haplogroup_unfiltered_results.csv and alpha_diversity_haplogroup_unfiltered.png / .pdf\n")
