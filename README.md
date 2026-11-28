@@ -21,12 +21,6 @@ then the remaining scripts in any order.
 
 ## What each script does
 
-### mtDNA quality control
-- Aligns the imputed mtDNA genotypes to the revised Cambridge Reference Sequence (rCRS), so that the
-  reference allele is coded 0 and the other allele 1 (mtDNA is haploid, so genotypes are 0/1, and mixed
-  calls are set to missing).
-
-
 ### Haplogroup significance to overall microbiome
 - Keeps haplogroups L0–L3, converts counts to relative abundance and measures dissimilarity between
   every pair of people (Bray–Curtis).
