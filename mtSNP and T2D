@@ -1,147 +1,147 @@
-library(lme4)   
- 
-# ---------------------------------------------------------
-# SETTINGS (set these before running if you want different values)
-# ---------------------------------------------------------
-if (!exists("N_PERM"))             N_PERM             <- 1000   # use 200 for a quick test
-if (!exists("MAF_MIN"))            MAF_MIN            <- 0.05
-if (!exists("MIN_CARRIERS"))       MIN_CARRIERS       <- 15     # people carrying the minor allele
-if (!exists("MIN_CASE_CARRIERS"))  MIN_CASE_CARRIERS  <- 5      # T2D cases carrying the minor allele
-if (!exists("CALL_RATE_MIN"))      CALL_RATE_MIN      <- 0.95
-if (!exists("R2_TAG"))             R2_TAG             <- 0.8    # SNPs above this r2 are grouped
-if (!exists("MIN_CARRIERS_SITE"))  MIN_CARRIERS_SITE  <- 10     # Run B: carriers within a site
-if (!exists("MIN_CASE_CARR_SITE")) MIN_CASE_CARR_SITE <- 3      # Run B: case carriers within a site
-if (!exists("MIN_CASES_SITE"))     MIN_CASES_SITE     <- 15     # Run B: a site needs this many T2D cases
-if (!exists("ADJUST_BMI"))         ADJUST_BMI         <- TRUE   # FALSE = leave BMI out (see note at the end)
-if (!exists("NUC_PCS"))            NUC_PCS            <- c("PC1", "PC2", "PC3")
-set.seed(1)
-# STEP 1: Define T2D (your composite definition)
-# ---------------------------------------------------------
+# =====================================================================
+# mtDNA variants and T2D: logistic regression of T2D on SNP carrier status
+#   Model: T2D ~ SNP carrier + age + BMI + PC1-PC3  (+ site as a fixed effect in Model A)
+#   PRIMARY analysis = TAG SNPs only (variants in LD, r2 >= 0.8, grouped; one tag per group = highest MAF),
+#   BH-q across the tags. SENSITIVITY analysis = every SNP tested individually (saved separately).
+#   Model A : all sites pooled, site fixed (dummy coded)
+#   Model B : each site separately, then fixed-effect inverse-variance meta-analysis (gives I2 and k)
+#             a site contributes if it has >= 15 T2D cases, >= 10 carriers and >= 3 carriers with T2D;
+#             at least two sites are required
+#   T2D definition: recorded diabetes status OR fasting glucose > 7 OR random glucose > 11.1 mmol/L OR
+#             diabetes medication; controls = none of these (same as "T2D and Haplogroup association")
+#   Also: which nominal hits are in LD with the focus tag (MT:15301_G_A)
+# =====================================================================
+MAF_MIN <- 0.05; MIN_CARRIERS <- 15; MIN_CASE_CARRIERS <- 5; CALL_RATE_MIN <- 0.95; R2_TAG <- 0.8
+MIN_CARRIERS_SITE <- 10; MIN_CASE_CARR_SITE <- 3; MIN_CASES_SITE <- 15
+FOCUS_TAG <- "MT:15301_G_A"
+NUC_PCS <- c("PC1", "PC2", "PC3")
+ADJ <- c("demographic_age", "anthropometric_bmi", NUC_PCS)
+
+# ---- T2D definition (composite, same as your earlier script) ----
 d <- All_with_haplogroup
-table(d$lab_fasting_confirmed, useNA = "always")      # check the coding is "Yes"/"No"
-summary(d$lab_glucose)
- 
-d$T2D_composite <- with(d,
-  ifelse(
-    (lab_fasting_confirmed == "Yes" & !is.na(lab_glucose) & lab_glucose > 7) |
-    (lab_fasting_confirmed == "No"  & !is.na(lab_glucose) & lab_glucose > 11.1) |
-    (!is.na(card_diabetes_status) & card_diabetes_status == "Yes") |
-    (!is.na(card_diabetes_treatment) & card_diabetes_treatment == "Yes"),
-    "T2D", "No"))
-d$T2D01 <- ifelse(d$T2D_composite == "T2D", 1, ifelse(d$T2D_composite == "No", 0, NA))
-table(d$T2D_composite, useNA = "always")
-# STEP 2: Build the analysis table (genotype + T2D + covariates)
-# ---------------------------------------------------------
-if (max(geno, na.rm = TRUE) == 2) {      # only needed if geno is still 0/1/2
-  geno[geno == 1] <- NA
-  geno[geno == 2] <- 1
-}
-stopifnot(all(c("general_site", "demographic_age", "anthropometric_bmi", NUC_PCS) %in% colnames(meta_all)))
- 
-ids <- intersect(rownames(geno), rownames(meta_all))
-dat <- meta_all[ids, c("general_site", "demographic_age", "anthropometric_bmi", NUC_PCS)]
-m   <- match(ids, d$general_sample_id)
-dat$T2D       <- d$T2D01[m]
-dat$hap_group <- substr(d$Haplogroup[m], 1, 2)
-adj <- c("demographic_age", if (ADJUST_BMI) "anthropometric_bmi", NUC_PCS)
-dat <- dat[complete.cases(dat[, c("T2D", "general_site", adj)]), ]
-dat$general_site <- droplevels(factor(dat$general_site))
-geno <- as.matrix(geno[rownames(dat), , drop = FALSE])
- 
-cat("\nPeople with genotype, T2D status and covariates:", nrow(dat), "\n")
-cat("T2D cases:", sum(dat$T2D == 1), "| controls:", sum(dat$T2D == 0), "\n")
+d$T2D01 <- with(d, ifelse(
+  (lab_fasting_confirmed == "Yes" & !is.na(lab_glucose) & lab_glucose > 7) |
+  (lab_fasting_confirmed == "No"  & !is.na(lab_glucose) & lab_glucose > 11.1) |
+  (!is.na(card_diabetes_status) & card_diabetes_status == "Yes") |
+  (!is.na(card_diabetes_treatment) & card_diabetes_treatment == "Yes"), 1, 0))
+
+# ---- analysis table ----
+G0 <- as.matrix(geno)
+if (max(G0, na.rm = TRUE) == 2) { G0[G0 == 1] <- NA; G0[G0 == 2] <- 1 }
+ids <- intersect(rownames(G0), rownames(meta_all))
+dat <- meta_all[ids, c("general_site", ADJ)]
+dat$T2D <- d$T2D01[match(ids, d$general_sample_id)]
+dat <- dat[complete.cases(dat), ]; dat$general_site <- droplevels(factor(dat$general_site))
+G0 <- G0[rownames(dat), , drop = FALSE]
+cat("People analysed:", nrow(dat), "| T2D cases:", sum(dat$T2D == 1), "| controls:", sum(dat$T2D == 0), "\n")
 print(table(site = dat$general_site, T2D = dat$T2D))
-# STEP 3: Filter SNPs and pick tag SNPs (on the T2D analysis sample)
-# ---------------------------------------------------------
-y_all  <- dat$T2D
-qc_all <- snp_qc(geno, y_all, MIN_CARRIERS, MIN_CASE_CARRIERS)
-cat("\n", sum(qc_all$keep), "of", ncol(geno), "SNPs pass the filters\n")
-G_all    <- geno[, qc_all$keep, drop = FALSE]
-tags_all <- choose_tags(G_all)
-cat("Independent tag SNPs (r2 >=", R2_TAG, "):", nrow(tags_all), "\n")
-Gt_all   <- G_all[, tags_all$tag, drop = FALSE]
-tag_info <- tags_all[, c("tag", "n_members", "members")]
-# STEP 4: RUN A - everyone pooled, site as a fixed effect (main analysis)
-# ---------------------------------------------------------
-XA   <- cov_matrix(dat, with_site = TRUE)
-scA  <- scan_logistic(Gt_all, y_all, XA)
-tabA <- data.frame(snp = rownames(scA), scA, row.names = NULL)
-tabA <- merge(tabA, tag_info, by.x = "snp", by.y = "tag", all.x = TRUE)
-tabA$carriers      <- colSums(Gt_all == 1, na.rm = TRUE)[tabA$snp]
-tabA$case_carriers <- colSums(Gt_all == 1 & y_all == 1, na.rm = TRUE)[tabA$snp]
- 
-strata <- dat$general_site                    # shuffle T2D only within sites
-minpA  <- replicate(N_PERM, min(scan_logistic(Gt_all, y_all[permute_idx(length(y_all), strata)], XA)[, "p"], na.rm = TRUE))
-resA   <- report_scan(tabA, minpA, "RUN A: all sites pooled, site as fixed effect", "mtdna_t2d_runA_pooled")
- 
-# ---------------------------------------------------------
-# STEP 5: RUN B - each site separately, then combined (meta-analysis)
-# ---------------------------------------------------------
-site_prep <- lapply(sort(unique(as.character(dat$general_site))), function(s) {
-  rows <- which(dat$general_site == s)
-  if (sum(dat$T2D[rows] == 1) < MIN_CASES_SITE) return(list(site = s, rows = rows, snps = character(0)))
-  qc <- snp_qc(Gt_all[rows, , drop = FALSE], dat$T2D[rows], MIN_CARRIERS_SITE, MIN_CASE_CARR_SITE, maf_min = 0)
-  list(site = s, rows = rows, snps = qc$snp[qc$keep],
-       G = Gt_all[rows, qc$snp[qc$keep], drop = FALSE], y = dat$T2D[rows],
-       X = cov_matrix(dat[rows, ], with_site = FALSE))
-})
-for (sp in site_prep)
-  cat("  ", sp$site, ": n =", length(sp$rows), "| cases:", sum(dat$T2D[sp$rows] == 1),
-      "| tag SNPs testable:", length(sp$snps), "\n")
- 
-scan_sites <- function(shuffle = FALSE) {
-  nm <- colnames(Gt_all)
-  W <- WB <- WB2 <- K <- setNames(numeric(length(nm)), nm)
-  for (sp in site_prep) {
-    if (length(sp$snps) == 0) next
-    y <- sp$y; if (shuffle) y <- y[sample.int(length(y))]
-    r  <- scan_logistic(sp$G, y, sp$X)
-    ok <- !is.na(r[, "se"]) & is.finite(r[, "se"]) & r[, "se"] > 0
-    w  <- ifelse(ok, 1 / r[, "se"]^2, 0); b <- ifelse(ok, r[, "beta"], 0)
-    s  <- rownames(r)
-    W[s] <- W[s] + w; WB[s] <- WB[s] + w * b; WB2[s] <- WB2[s] + w * b^2; K[s] <- K[s] + ok
-  }
-  beta <- WB / W; se <- 1 / sqrt(W)
-  p    <- 2 * pnorm(-abs(beta / se))
-  Q    <- WB2 - WB^2 / W
-  I2   <- pmax(0, (Q - (K - 1)) / Q)
-  p[K < 2] <- NA                                  # need at least 2 sites
-  data.frame(snp = nm, beta = beta, se = se, p = p, k = K, I2 = I2, row.names = NULL)
+
+# ---- QC ----
+qc <- function(G, y, minc, mincase, maf_min) {
+  n1 <- colSums(G == 1, na.rm = TRUE); n0 <- colSums(G == 0, na.rm = TRUE); mac <- pmin(n1, n0)
+  cc <- colSums(G == 1 & y == 1, na.rm = TRUE)
+  colMeans(!is.na(G)) >= CALL_RATE_MIN & mac >= minc & mac / (n1 + n0) >= maf_min & cc >= mincase
 }
- 
-tabB <- merge(scan_sites(), tag_info, by.x = "snp", by.y = "tag", all.x = TRUE)
-tabB$carriers      <- colSums(Gt_all == 1, na.rm = TRUE)[tabB$snp]
-tabB$case_carriers <- colSums(Gt_all == 1 & y_all == 1, na.rm = TRUE)[tabB$snp]
-minpB <- replicate(N_PERM, min(scan_sites(shuffle = TRUE)$p, na.rm = TRUE))
-resB  <- report_scan(tabB, minpB, "RUN B: each site separately, combined across sites", "mtdna_t2d_runB_meta")
- 
-# ---------------------------------------------------------
-# STEP 6: Checks on the top SNPs (random intercept for site, haplogroup)
-# ---------------------------------------------------------
-# For the strongest SNPs in Run A: does the result hold with site as a random
-# intercept, and after adjusting for haplogroup? (A tag that marks a major
-# branch, such as the L2/L3 split, cannot be separated from haplogroup.)
-top_snps <- head(resA$snp[resA$p < 0.05], 5)
-top_checks <- NULL
-if (length(top_snps) > 0) {
-  top_checks <- do.call(rbind, lapply(top_snps, function(s) {
-    df <- data.frame(T2D = dat$T2D, snp = Gt_all[, s], site = dat$general_site,
-                     hap = factor(dat$hap_group), dat[, adj, drop = FALSE])
-    df[adj] <- lapply(df[adj], function(v) as.numeric(scale(v)))   # helps convergence
-    df <- df[!is.na(df$snp), ]
-    f_fix <- reformulate(c("snp", adj, "site"), response = "T2D")
-    f_ran <- as.formula(paste("T2D ~ snp +", paste(adj, collapse = " + "), "+ (1 | site)"))
-    f_hap <- reformulate(c("snp", adj, "site", "hap"), response = "T2D")
-    grab  <- function(fit) { cf <- summary(fit)$coefficients["snp", ]; c(OR = exp(cf[1]), p = cf[4]) }
-    safe  <- function(expr) tryCatch(expr, error = function(e) c(OR = NA, p = NA))
-    rbind(
-      data.frame(snp = s, model = "site fixed (main)",        t(safe(grab(glm(f_fix, binomial, df))))),
-      data.frame(snp = s, model = "site random intercept",    t(safe(grab(suppressWarnings(glmer(f_ran, df, family = binomial)))))),
-      data.frame(snp = s, model = "adjusted for haplogroup",  t(safe(grab(glm(f_hap, binomial, df))))))
-  }))
-  rownames(top_checks) <- NULL
-  cat("\n===== Top SNP checks (OR per carrier; p) =====\n")
-  print(top_checks, digits = 3)
+keep <- qc(G0, dat$T2D, MIN_CARRIERS, MIN_CASE_CARRIERS, MAF_MIN)
+G <- G0[, keep, drop = FALSE]
+cat("\nSNPs passing QC:", ncol(G), "of", ncol(G0), "\n")
+
+# ---- tags (SNPs with r2 >= R2_TAG are grouped; the most common SNP in each group is the tag) ----
+r <- suppressWarnings(cor(G, use = "pairwise.complete.obs")); r[is.na(r)] <- 0
+cl <- cutree(hclust(as.dist(1 - r^2), method = "complete"), h = 1 - R2_TAG + 1e-9)
+p1 <- colMeans(G == 1, na.rm = TRUE); maf <- pmin(p1, 1 - p1)
+tag_of <- sapply(split(names(cl), cl), function(m) m[which.max(maf[m])])
+cl_tag <- tag_of[as.character(cl)]; names(cl_tag) <- names(cl)
+tags <- unique(unname(tag_of)); cat("Tag SNPs (r2 >=", R2_TAG, "):", length(tags), "\n")
+
+# ---- logistic regression helpers ----
+fit_one <- function(g, y, X) {
+  ok <- !is.na(g)
+  if (sum(g[ok] == 1 & y[ok] == 1) < 1 || sum(g[ok] == 1 & y[ok] == 0) < 1) return(c(NA, NA, NA))
+  Xs <- cbind(X[ok, , drop = FALSE], snp = g[ok])
+  f <- suppressWarnings(glm.fit(Xs, y[ok], family = binomial()))
+  if (!f$converged || f$rank < ncol(Xs) || any(f$fitted.values < 1e-8 | f$fitted.values > 1 - 1e-8)) return(c(NA, NA, NA))
+  k <- ncol(Xs); cv <- chol2inv(f$qr$qr[1:k, 1:k, drop = FALSE]); b <- unname(f$coefficients[k]); se <- sqrt(cv[k, k])
+  c(b, se, 2 * pnorm(-abs(b / se)))
 }
- 
-save(resA, resB, tags_all, top_checks, dat, file = "mtdna_t2d_results.RData")
+scan <- function(G, y, X) { o <- t(vapply(seq_len(ncol(G)), function(j) fit_one(G[, j], y, X), numeric(3)))
+                            dimnames(o) <- list(colnames(G), c("beta", "se", "p")); o }
+XA <- model.matrix(reformulate(c(ADJ, "general_site")), data = dat)
+
+# ---- MODEL A: pooled, site fixed ----
+A <- as.data.frame(scan(G, dat$T2D, XA)); A$snp <- rownames(A)
+A$carriers <- colSums(G == 1, na.rm = TRUE)[A$snp]; A$case_carriers <- colSums(G == 1 & dat$T2D == 1, na.rm = TRUE)[A$snp]
+A$tag <- cl_tag[A$snp]; A$is_tag <- A$snp %in% tags
+A <- A[!is.na(A$p), ]
+A$OR <- exp(A$beta); A$OR_low <- exp(A$beta - 1.96 * A$se); A$OR_high <- exp(A$beta + 1.96 * A$se)
+A$q_BH_all_snps <- p.adjust(A$p, "BH")
+A$q_BH_tags <- NA; A$q_BH_tags[A$is_tag] <- p.adjust(A$p[A$is_tag], "BH")
+A$r2_with_focus_tag <- if (FOCUS_TAG %in% colnames(G)) round(cor(G, G[, FOCUS_TAG], use = "pairwise.complete.obs")[A$snp, 1]^2, 2) else NA
+A <- A[order(A$p), ]
+
+# ---- MODEL B: each site separately, then meta-analysis ----
+W <- WB <- WB2 <- K <- setNames(numeric(ncol(G)), colnames(G))
+for (s in levels(dat$general_site)) {
+  rows <- which(dat$general_site == s); y <- dat$T2D[rows]
+  if (sum(y == 1) < MIN_CASES_SITE) next
+  g <- G[rows, , drop = FALSE]; ks <- qc(g, y, MIN_CARRIERS_SITE, MIN_CASE_CARR_SITE, 0)
+  if (!any(ks)) next
+  rs <- scan(g[, ks, drop = FALSE], y, model.matrix(reformulate(ADJ), data = dat[rows, ]))
+  ok <- !is.na(rs[, "se"]) & rs[, "se"] > 0; nm <- rownames(rs)
+  w <- ifelse(ok, 1 / rs[, "se"]^2, 0); b <- ifelse(ok, rs[, "beta"], 0)
+  W[nm] <- W[nm] + w; WB[nm] <- WB[nm] + w * b; WB2[nm] <- WB2[nm] + w * b^2; K[nm] <- K[nm] + ok
+}
+B <- data.frame(snp = names(W), beta = WB / W, se = 1 / sqrt(W), k = K, row.names = NULL)
+Q <- WB2 - WB^2 / W; B$I2 <- pmax(0, (Q - (K - 1)) / Q); B$p <- 2 * pnorm(-abs(B$beta / B$se)); B$p[B$k < 2] <- NA
+B <- B[!is.na(B$p), ]; B$OR <- exp(B$beta); B$OR_low <- exp(B$beta - 1.96 * B$se); B$OR_high <- exp(B$beta + 1.96 * B$se)
+B$q_BH_all_snps <- p.adjust(B$p, "BH"); B$is_tag <- B$snp %in% tags
+B$q_BH_tags <- NA; B$q_BH_tags[B$is_tag] <- p.adjust(B$p[B$is_tag], "BH"); B <- B[order(B$p), ]
+
+# ---- summaries in the form of your paragraph ----
+summ <- function(T, label) {
+  nom <- T[T$p < 0.05, ]
+  cat("\n=====", label, "=====\n")
+  cat("SNPs tested:", nrow(T), "| p < 0.05:", nrow(nom), "(expected by chance:", round(0.05 * nrow(T), 1), ")\n")
+  if (nrow(nom) > 0) cat("OR range among those:", round(min(nom$OR), 2), "to", round(max(nom$OR), 2), "\n")
+  if (!is.null(T$r2_with_focus_tag) && nrow(nom) > 0)
+    cat("Nominal hits with r2 >= 0.8 with", FOCUS_TAG, ":", sum(nom$r2_with_focus_tag >= 0.8, na.rm = TRUE), "of", nrow(nom), "\n")
+  t1 <- T[1, ]
+  cat(sprintf("Smallest p: %.3g for %s (OR %.2f, 95%% CI %.2f-%.2f)%s\n", t1$p, t1$snp, t1$OR, t1$OR_low, t1$OR_high,
+      if (!is.null(t1$carriers)) sprintf("; %d carriers, %d T2D cases", t1$carriers, t1$case_carriers) else ""))
+  if (!is.null(t1$I2)) cat(sprintf("  I2 = %.2f, k = %d sites\n", t1$I2, t1$k))
+  cat(sprintf("Smallest BH q: %.3g across all SNPs | %.3g across the %d tags\n", min(T$q_BH_all_snps), min(T$q_BH_tags, na.rm = TRUE), sum(T$is_tag)))
+}
+summ(A, "MODEL A: pooled, site fixed"); summ(B, "MODEL B: per-site meta-analysis")
+cat("\nTop 10, Model A:\n"); print(head(A[, c("snp", "OR", "OR_low", "OR_high", "p", "q_BH_all_snps", "q_BH_tags", "carriers", "case_carriers", "r2_with_focus_tag")], 10), row.names = FALSE, digits = 3)
+cat("\nTop 10, Model B:\n"); print(head(B[, c("snp", "OR", "OR_low", "OR_high", "p", "q_BH_all_snps", "q_BH_tags", "k", "I2")], 10), row.names = FALSE, digits = 3)
+write.csv(A, "mtsnp_t2d_allSNPs_modelA.csv", row.names = FALSE); write.csv(B, "mtsnp_t2d_allSNPs_modelB.csv", row.names = FALSE)
+cat("\nSaved (all SNPs, sensitivity): mtsnp_t2d_allSNPs_modelA.csv and mtsnp_t2d_allSNPs_modelB.csv\n")
+
+# =====================================================================
+# PRIMARY RESULT: tag SNPs only, BH across the tags
+# =====================================================================
+# how many SNPs each tag represents (from Model A's tag column)
+rep_n <- table(A$tag)
+A$snps_represented <- as.integer(rep_n[A$snp])
+
+# ---- keep tags only, then re-correct across the tags ----
+At <- A[A$is_tag, ]; At$q_BH_tags <- p.adjust(At$p, "BH")
+Bt <- B[B$is_tag, ]; Bt$q_BH_tags <- p.adjust(Bt$p, "BH")
+Bt$snps_represented <- as.integer(rep_n[Bt$snp])
+At <- At[order(At$p), ]; Bt <- Bt[order(Bt$p), ]
+
+cat("Tags tested:  Model A =", nrow(At), "| Model B =", nrow(Bt), "\n")
+cat("Model A: tags with p < 0.05 =", sum(At$p < 0.05), "| smallest BH-q =", signif(min(At$q_BH_tags), 3), "\n")
+cat("Model B: tags with p < 0.05 =", sum(Bt$p < 0.05), "| smallest BH-q =", signif(min(Bt$q_BH_tags), 3), "\n")
+
+fmt <- function(x) sprintf("%.2f (%.2f-%.2f)", x$OR, x$OR_low, x$OR_high)
+tabA <- data.frame(Tag = At$snp, SNPs_represented = At$snps_represented, OR_95CI = fmt(At),
+                   p = signif(At$p, 3), BH_q_tags = signif(At$q_BH_tags, 3),
+                   Carriers = At$carriers, T2D_cases_among_carriers = At$case_carriers)
+tabB <- data.frame(Tag = Bt$snp, SNPs_represented = Bt$snps_represented, OR_95CI = fmt(Bt),
+                   p = signif(Bt$p, 3), BH_q_tags = signif(Bt$q_BH_tags, 3), k_sites = Bt$k, I2 = round(Bt$I2, 2))
+cat("\nModel A (pooled, site fixed) - top 10 tags:\n"); print(head(tabA, 10), row.names = FALSE)
+cat("\nModel B (per-site meta-analysis) - top 10 tags:\n"); print(head(tabB, 10), row.names = FALSE)
+write.csv(tabA, "t2d_tags_only_modelA.csv", row.names = FALSE)
+write.csv(tabB, "t2d_tags_only_modelB.csv", row.names = FALSE)
+cat("\nSaved t2d_tags_only_modelA.csv and t2d_tags_only_modelB.csv\n")
