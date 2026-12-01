@@ -1,8 +1,25 @@
-# ---- SPECIES RUN:----
-taxa_counts <- species_t_all          
+# =====================================================================
+# mtDNA tag SNPs vs species OR genus abundance (three runs)
+#   Set LEVEL to "species" or "genus" and run the script once for each.
+#   Variants: MAF >= 5%, >= 15 carriers (>= 10 within a site), call rate >= 95%; heterozygous calls = missing.
+#   Variants in LD (r2 >= 0.8) are grouped and ONE tag SNP per group (highest MAF) is tested against each taxon.
+#   Model per tag SNP x taxon: log2 relative abundance ~ SNP + age + BMI + antibiotic use + PC1-PC3 (+ site in Run 3)
+#   Taxa: detected in >= 10% of the people in the sample being analysed (per site in Run 2).
+#   RUN 1  Agincourt only            RUN 2  each site separately, then fixed-effect inverse-variance
+#   meta-analysis (I2 = between-site disagreement, k = number of sites)    RUN 3  all sites pooled, site fixed.
+#   q-values: BH within each run (tag SNPs x taxa). Family-wise permutation p-values are NOT computed here:
+#   they come from "mtSNP & Abundance-Freedman-Lane permutation.R".
+# =====================================================================
+LEVEL <- "species"                   # <- change to "genus" for the genus run
 NUC_PCS     <- c("PC1", "PC2", "PC3")
-N_PERM      <- 1000                  
-cat("species table:", dim(taxa_counts), "\n")
+N_PERM      <- 1000                  # kept for compatibility; not used here
+to_counts <- function(df) {
+  df <- as.data.frame(df)
+  if ("general_sample_id" %in% names(df)) { rownames(df) <- df$general_sample_id; df$general_sample_id <- NULL }
+  as.matrix(df)
+}
+taxa_counts <- to_counts(if (LEVEL == "species") species_t_all else genus_t_all)
+cat(LEVEL, "table:", dim(taxa_counts), "\n")
 # ---------------------------------------
 
 # SETTINGS
@@ -141,6 +158,8 @@ to_table <- function(lst) {
 report_scan <- function(tab, minp = NULL, label, prefix) {
   tab <- tab[!is.na(tab$p), ]
   tab$q_BH <- p.adjust(tab$p, "BH")
+  tab$ci_low <- tab$beta - 1.96 * tab$se; tab$ci_high <- tab$beta + 1.96 * tab$se
+  tab$fold <- 2^tab$beta                         # carriers vs non-carriers
   tab <- tab[order(tab$p), ]
   n <- nrow(tab)
   lambda <- median(qchisq(tab$p, 1, lower.tail = FALSE)) / qchisq(0.5, 1)
@@ -152,6 +171,11 @@ report_scan <- function(tab, minp = NULL, label, prefix) {
        xlab = "Expected -log10(p)", ylab = "Observed -log10(p)")
   abline(0, 1, col = "red")
   dev.off()
+  cat("\n=====", label, "=====\n")
+  cat("Tests:", n, "| lambda:", round(lambda, 2), "| p < 0.05:", sum(tab$p < 0.05), "(expected", round(0.05 * n), ")",
+      "| smallest BH q:", signif(min(tab$q_BH), 3), "\n")
+  print(head(tab[, intersect(c("snp", "taxon", "beta", "fold", "ci_low", "ci_high", "p", "q_BH", "k", "I2", "n_members"), names(tab))], 10),
+        row.names = FALSE, digits = 3)
   write.csv(tab, paste0(prefix, "_results.csv"), row.names = FALSE)
   invisible(tab)
 }
@@ -182,43 +206,10 @@ tab1 <- to_table(sc1)
 tab1 <- merge(tab1, tags1[, c("tag", "n_members", "members")], by.x = "snp", by.y = "tag", all.x = TRUE)
 tab1$carriers <- colSums(G1t == 1, na.rm = TRUE)[tab1$snp]
  
-minp1 <- replicate(N_PERM, min(scan_all(G1t[permute_idx(nrow(G1t)), , drop = FALSE], Y1, X1)$p, na.rm = TRUE))
-res1  <- report_scan(tab1, minp1, paste("RUN 1:", first_site, "only"), "species_mtdna_run1_agincourt")
+res1  <- report_scan(tab1, NULL, paste("RUN 1:", first_site, "only"), paste0(LEVEL, "_mtdna_run1_agincourt"))
 
------------------------------------------
-# Confirmation of a Anaerotruncus
- --------------------------------------
-snp <- "MT:15466_G_A"
-tx  <- "Anaerotruncus sp. CAG:390 [ref_mOTU_v3_07591]"
-stopifnot(tx %in% colnames(Y), snp %in% colnames(geno))
-
-# ---- build the table ----
-ids <- Reduce(intersect, list(rownames(Y), rownames(geno), rownames(meta_all)))
-d <- data.frame(meta_all[ids, c("general_site", "demographic_age", "anthropometric_bmi",
-                                "antibiotics_collapsed", "PC1", "PC2", "PC3")],
-                snp = geno[ids, snp], y = Y[ids, tx])
-rownames(d) <- ids
-d$hap <- substr(All_with_haplogroup$Haplogroup[match(ids, All_with_haplogroup$general_sample_id)], 1, 2)
-d <- d[!is.na(d$snp), ]
-d$detected <- d$y > min(d$y) + 1e-9            # the zero-replacement floor = not detected
-ag <- d[d$general_site == "Agincourt", ]
-cat("Agincourt carriers:", sum(ag$snp == 1), "(expect 48) | non-carriers:", sum(ag$snp == 0), "\n")
-
-f <- y ~ snp + demographic_age + anthropometric_bmi + antibiotics_collapsed + PC1 + PC2 + PC3
-
-# ---- 1. Is it a detection effect? ----
-cat("\n== 1. Detected vs carrier (Agincourt) ==\n")
-tab <- table(carrier = ag$snp, detected = ag$detected); print(tab)
-print(round(prop.table(tab, 1), 2))
-print(fisher.test(tab)$p.value)
-
-# ---- 2. Is the SNP a haplogroup marker? ----
-cat("\n== 2. SNP by haplogroup ==\n")
-cat("Agincourt:\n"); print(table(snp = ag$snp, haplogroup = ag$hap, useNA = "ifany"))
-cat("All sites:\n");  print(table(snp = d$snp,  haplogroup = d$hap,  useNA = "ifany"))
-
-# ---- 3. Per-site estimates ----
-  print(coef(summary(lm(f, det)))["snp", ], digits = 3) else cat("too few to fit\n") == 0), "\n")A, p = NA)
+# (An exploratory single-SNP confirmation block for Anaerotruncus was removed from this script: it did not run
+#  as written. Per-site checks of a single pair are in the report supplement.)
 
 # =========================================================
 # RUN 2: ALL SITES, SEPARATELY, THEN COMBINED (meta-analysis)
@@ -276,8 +267,7 @@ scan_sites <- function(Gt, shuffle = FALSE) {
 sc2  <- scan_sites(Gt_all)
 tab2 <- to_table(sc2)
 tab2 <- merge(tab2, tags_all[, c("tag", "n_members", "members")], by.x = "snp", by.y = "tag", all.x = TRUE)
-minp2 <- replicate(N_PERM, min(scan_sites(Gt_all, shuffle = TRUE)$p, na.rm = TRUE))
-res2  <- report_scan(tab2, minp2, "RUN 2: all sites, combined across sites", "species_mtdna_run2_allsites_meta")
+res2  <- report_scan(tab2, NULL, "RUN 2: all sites, combined across sites", paste0(LEVEL, "_mtdna_run2_allsites_meta"))
  
  
 # =========================================================
@@ -292,8 +282,6 @@ tab3 <- to_table(sc3)
 tab3 <- merge(tab3, tags_all[, c("tag", "n_members", "members")], by.x = "snp", by.y = "tag", all.x = TRUE)
 tab3$carriers <- colSums(Gt_all == 1, na.rm = TRUE)[tab3$snp]
  
-strata <- meta_all$general_site                    # shuffle only within sites
-minp3 <- replicate(N_PERM, min(scan_all(Gt_all[permute_idx(nrow(Gt_all), strata), , drop = FALSE], Y3, X3)$p, na.rm = TRUE))
-res3  <- report_scan(tab3, minp3, "RUN 3: all sites pooled, site as covariate", "species_mtdna_run3_pooled")
+res3  <- report_scan(tab3, NULL, "RUN 3: all sites pooled, site as covariate", paste0(LEVEL, "_mtdna_run3_pooled"))
  
-save(res1, res2, res3, tags1, tags_all, file = "species_mtdna_association_results.RData")
+save(res1, res2, res3, tags1, tags_all, file = paste0(LEVEL, "_mtdna_association_results.RData"))
