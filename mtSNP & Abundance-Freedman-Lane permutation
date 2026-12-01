@@ -1,132 +1,224 @@
-# =============================================================================
-# Freedman-Lane permutation on ALL SNPs individually, then grouped into clusters
-# Gives per-test permutation p (p_perm), family-wise max-T p (p_maxT) and BH q
-# Run for species and for genus
-# =============================================================================
-N_PERM <- 1000                     
+# =====================================================================
+# mtDNA tag SNP vs SPECIES or GENUS abundance: Freedman-Lane family-wise p for all three runs
+#   Set LEVEL below to "genus" or "species" and run once for each.
+#   Tests the TAG SNPs only (one per LD group, r2 >= 0.8, highest MAF), as in the report Methods.
+#   Run 1 : Agincourt only
+#   Run 2 : each site separately, then combined across sites (inverse-variance meta-analysis)
+#   Run 3 : all sites pooled, site as fixed effect (dummy variables)
+# For every tag SNP x taxon test each run gives:
+#   p_param : ordinary p      q_BH : BH q-value over the run's tests
+#   p_maxT  : FAMILY-WISE p (best of ALL tests in the run)
+# =====================================================================
+
+# ---------------- SETTINGS (fixed in advance) ----------------
+LEVEL              <- "genus"   # <- "genus" or "species"
+N_PERM             <- 1000     
+MAF_MIN            <- 0.05
+MIN_CARRIERS       <- 15       # Run 1 (within Agincourt) and Run 3 (pooled)
+MIN_CARRIERS_SITE  <- 10       # Run 2 (within each site)
+CALL_RATE_MIN      <- 0.95
+R2_TAG             <- 0.8
+TAXA_PREV_MIN      <- 0.10
+PREV_SENS          <- 0.25
+NUC_PCS            <- c("PC1", "PC2", "PC3")
+FIRST_SITE         <- "Agincourt"
 set.seed(1)
 
-# ---------------------------------------------------------
-# 1. Functions
-# ---------------------------------------------------------
-make_Z <- function(Z_df) {                                                  # Build covariate design matrix
-  Z_df[] <- lapply(Z_df, function(v) if (is.character(v)) factor(v) else v) # Convert character variables to factors (R doesnt accept characters)
-  model.matrix(~ ., data = Z_df)                                            # Create model matrix with dummy variables and intercept
+# ---------------- STEP 1: line up the data ----------------
+to_counts <- function(df) {
+  df <- as.data.frame(df)
+  if ("general_sample_id" %in% names(df)) { rownames(df) <- df$general_sample_id; df$general_sample_id <- NULL }
+  as.matrix(df)
 }
+counts_all <- to_counts(if (LEVEL == "genus") genus_t_all else species_t_all)
+covars <- c("demographic_age", "anthropometric_bmi", "antibiotics_collapsed", NUC_PCS)
+needed <- c("general_site", covars)
+stopifnot(all(needed %in% colnames(meta_all)), FIRST_SITE %in% meta_all$general_site)
 
-make_Y <- function(counts) {                                               # Convert counts to log2 relative abundance
+ids <- Reduce(intersect, list(rownames(geno), rownames(counts_all), rownames(meta_all)))
+ids <- ids[complete.cases(meta_all[ids, needed])]
+G0 <- as.matrix(geno[ids, , drop = FALSE])
+if (max(G0, na.rm = TRUE) == 2) { G0[G0 == 1] <- NA; G0[G0 == 2] <- 1 }   # only if still coded 0/1/2
+meta       <- droplevels(meta_all[ids, ])
+counts_all <- counts_all[ids, , drop = FALSE]
+site_all   <- factor(meta$general_site)
+cat("People:", length(ids), "\n"); print(table(site_all))
+
+# ---------------- STEP 2: helper functions ----------------
+snp_qc <- function(G, min_carriers, maf_min) {
+  n1 <- colSums(G == 1, na.rm = TRUE); n0 <- colSums(G == 0, na.rm = TRUE); mac <- pmin(n1, n0)
+  colMeans(!is.na(G)) >= CALL_RATE_MIN & mac >= min_carriers & mac / (n1 + n0) >= maf_min
+}
+choose_tags <- function(G, r2 = R2_TAG) {
+  if (ncol(G) == 1) return(data.frame(tag = colnames(G), n_members = 1, members = colnames(G)))
+  r <- suppressWarnings(cor(G, use = "pairwise.complete.obs")); r[is.na(r)] <- 0
+  cl  <- cutree(hclust(as.dist(1 - r^2), method = "complete"), h = 1 - r2 + 1e-9)
+  p1  <- colMeans(G == 1, na.rm = TRUE); maf <- pmin(p1, 1 - p1)
+  do.call(rbind, lapply(sort(unique(cl)), function(k) {
+    m <- names(cl)[cl == k]
+    data.frame(tag = m[which.max(maf[m])], n_members = length(m), members = paste(m, collapse = ";"))
+  }))
+}
+make_Y <- function(counts) {
   prop <- counts / rowSums(counts)
-  Y <- apply(prop, 2, function(x) { x[x == 0] <- min(x[x > 0]) / 2; log2(x) }) # Replace zeros with half minimum non-zero abundance
-  rownames(Y) <- rownames(counts)        # Log2(x) Reduce skewness and make abundance values more comparable
-  Y
+  Y <- apply(prop, 2, function(x) { x[x == 0] <- min(x[x > 0]) / 2; log2(x) })
+  rownames(Y) <- rownames(counts); Y
 }
-
-fl_full <- function(G, Y, Z, site, n_perm = N_PERM, verbose = TRUE) {  # Run Freedman-Lane on all SNP × taxon pairs
-  stopifnot(nrow(G) == nrow(Y), nrow(Y) == nrow(Z), length(site) == nrow(Y))
-  n <- nrow(Y)                                                     # Number of individuals
-  G <- apply(G, 2, function(g) { g[is.na(g)] <- mean(g, na.rm = TRUE); g })  # Impute missing genotypes with SNP mean
-
-  qz <- qr(Z); Q <- qr.Q(qz)[, seq_len(qz$rank), drop = FALSE] # QR decomposition of covariate matrix 
-  resid_Z <- function(M) M - Q %*% crossprod(Q, M) # Residualize any matrix against covariates
-  df <- n - qz$rank - 1    # Residual degrees of freedom
-
-  Gr <- resid_Z(G); gg <- colSums(Gr^2)  # SNPs after removing covariate effects
-  ok <- gg > 1e-8; Gr <- Gr[, ok, drop = FALSE]; gg <- gg[ok]  # Remove SNPs explained completely by covariates
-  R  <- resid_Z(Y)   # Reduced-model residuals (unexplained abundance) 
-
-  tstat <- function(Rm) {   # Compute beta, SE and t-statistics
-    E   <- resid_Z(Rm)         # Residualize permuted abundance matrix (Y*)
-    B   <- crossprod(Gr, Rm) / gg         # SNP effect size estimate (beta)
-    sse <- matrix(colSums(E^2), nrow = length(gg), ncol = ncol(E), byrow = TRUE) - B^2 * gg
-    se  <- sqrt(pmax(sse, 1e-12) / df / gg) # Standard error of beta
-    list(beta = B, se = se, t = B / se)  # t-statistic for SNP effect
-  }
-
-  obs <- tstat(Y); obs_abs <- abs(obs$t) # Observed statistics from real data (tobs)
-  count <- matrix(0, nrow(obs_abs), ncol(obs_abs)) # Per-test permutation counters
-  maxT  <- numeric(n_perm)   # Maximum t-statistic from each permutation
-
-  for (b in seq_len(n_perm)) {   # Repeat permutations
-    idx <- seq_len(n)
-    for (s in levels(site)) { w <- which(site == s); idx[w] <- w[sample.int(length(w))] } # Permute within site only & Shuffle individuals within site
-    tt <- abs(tstat(R[idx, , drop = FALSE])$t)   # Calculate t-statistics from permuted residuals (Y∗=Y^+R∗)
-    count   <- count + (tt >= obs_abs)          # per-test counter
-    maxT[b] <- max(tt)                          # family-wise null (Largest t-statistic across all tests)
-    if (verbose && b %% 100 == 0) cat("shuffle", b, "of", n_perm, "\n")
-  }
-# Build results table
-  out <- data.frame(snp   = rep(colnames(Gr), times = ncol(Y)),
-                    taxon = rep(colnames(Y),  each  = ncol(Gr)),
-                    beta  = as.vector(obs$beta), se = as.vector(obs$se), t = as.vector(obs$t),
-                    n_extreme = as.vector(count))
-  out$p_param <- 2 * pt(-abs(out$t), df)   # Standard regression p-value
-  out$p_perm  <- (out$n_extreme + 1) / (n_perm + 1)  # Per-test Freedman-Lane p-value
-  out$p_maxT  <- (vapply(abs(out$t), function(x) sum(maxT >= x), numeric(1)) + 1) / (n_perm + 1)  How often did ANY SNP-taxon association in the entire scan produce a t-statistic this large?
+make_Z <- function(Z_df) {                        # drops covariates that do not vary in this sample
+  Z_df[] <- lapply(Z_df, function(v) if (is.character(v)) factor(v) else v)
+  Z_df <- droplevels(Z_df)
+  Z_df <- Z_df[, vapply(Z_df, function(v) length(unique(v)) > 1, logical(1)), drop = FALSE]
+  model.matrix(~ ., data = Z_df)
+}
+# Freedman-Lane building blocks: covariates removed from SNPs and outcomes once
+fl_prep <- function(G, Y, Z) {
+  G <- apply(G, 2, function(g) { g[is.na(g)] <- mean(g, na.rm = TRUE); g })
+  qz <- qr(Z); Q <- qr.Q(qz)[, seq_len(qz$rank), drop = FALSE]
+  resid_Z <- function(M) M - Q %*% crossprod(Q, M)
+  Gr <- resid_Z(G); gg <- colSums(Gr^2); ok <- gg > 1e-8
+  list(Gr = Gr[, ok, drop = FALSE], gg = gg[ok], R = resid_Z(Y), Y = Y,
+       resid_Z = resid_Z, df = nrow(Y) - qz$rank - 1)
+}
+fl_t <- function(pr, Rm) {                         # SNP effect and SE for every SNP x taxon
+  E   <- pr$resid_Z(Rm)
+  B   <- crossprod(pr$Gr, Rm) / pr$gg
+  sse <- matrix(colSums(E^2), nrow = length(pr$gg), ncol = ncol(E), byrow = TRUE) - B^2 * pr$gg
+  se  <- sqrt(pmax(sse, 1e-12) / pr$df / pr$gg)
+  list(beta = B, se = se, t = B / se)
+}
+fw <- function(x, null) (length(null) - findInterval(x, sort(null), left.open = TRUE) + 1) / (length(null) + 1)
+finish <- function(out, maxT, maxT_s, n_perm, prev_pct, tags, label, prefix, G_for_carriers = NULL) {
+  out$p_perm <- (out$n_extreme + 1) / (n_perm + 1)
+  out$p_maxT <- fw(abs(out$stat), maxT)
+  out$prevalence_pct <- round(prev_pct[out$taxon], 1)
+  s <- out$prevalence_pct >= 100 * PREV_SENS
+  out$p_maxT_25 <- ifelse(s, fw(abs(out$stat), maxT_s), NA_real_)
+  out$q_BH <- p.adjust(out$p_param, "BH")
+  out$q_BH_25 <- NA_real_; out$q_BH_25[s] <- p.adjust(out$p_param[s], "BH")
+  out$ci_low <- out$beta - 1.96 * out$se; out$ci_high <- out$beta + 1.96 * out$se
+  out$n_members <- tags$n_members[match(out$snp, tags$tag)]
+  out$members   <- tags$members[match(out$snp, tags$tag)]
+  if (!is.null(G_for_carriers)) out$carriers <- colSums(G_for_carriers == 1, na.rm = TRUE)[out$snp]
   out <- out[order(out$p_param), ]
-  attr(out, "maxT") <- maxT     # Save maxT null distribution
+  n <- nrow(out); lambda <- median(qchisq(out$p_param, 1, lower.tail = FALSE)) / qchisq(0.5, 1)
+  cat("\n=====", label, "=====\n")
+  cat("Tests:", n, "| tag SNPs:", length(unique(out$snp)), "| taxa:", length(unique(out$taxon)),
+      "| lambda:", round(lambda, 2), "\n")
+  cat("p < 0.05:", sum(out$p_param < 0.05), "(expected", round(0.05 * n), ")\n")
+  cat("Smallest p:", signif(min(out$p_param), 3), "| smallest BH q:", signif(min(out$q_BH), 3),
+      "| smallest per-test permutation p:", signif(min(out$p_perm), 3),
+      "| FAMILY-WISE p:", signif(min(out$p_maxT), 3), "\n")
+  cat("Smallest family-wise p among taxa >= 25% prevalence:", signif(min(out$p_maxT_25, na.rm = TRUE), 3),
+      "| smallest BH q there:", signif(min(out$q_BH_25, na.rm = TRUE), 3), "\n")
+  cat("5% family-wise threshold on the test statistic:", round(quantile(maxT, 0.95), 2), "\n")
+  show <- intersect(c("snp", "taxon", "beta", "ci_low", "ci_high", "p_param", "q_BH", "p_perm", "p_maxT",
+                      "prevalence_pct", "carriers", "k", "I2", "n_members"), names(out))
+  print(head(out[, show], 10), row.names = FALSE, digits = 3)
+  write.csv(out, paste0(prefix, "_results.csv"), row.names = FALSE)
   out
 }
 
-# ---------------------------------------------------------
-# 2. All SNPs passing QC (no tagging) and the cluster map
-# ---------------------------------------------------------
-stopifnot(exists("geno"), exists("tags_all"), exists("meta_all"))
-call_rate <- colMeans(!is.na(geno))                                   # SNP call rate
-n1  <- colSums(geno == 1, na.rm = TRUE); n0 <- colSums(geno == 0, na.rm = TRUE)
-mac <- pmin(n1, n0); maf <- mac / (n1 + n0)                           # Minor allele count & minor allele freq
-G_all <- geno[, call_rate >= 0.95 & mac >= 15 & maf >= 0.05, drop = FALSE] # Keep QC-passing SNPs
-cat("SNPs passing QC:", ncol(G_all), "| people:", nrow(G_all),
-    "| clusters:", nrow(tags_all), "\n")                # expect ~138, ~1,419, 46
-
-members <- strsplit(tags_all$members, ";")
-snp2tag <- setNames(rep(tags_all$tag, lengths(members)), unlist(members)) # Map SNPs to linkage clusters
-nmem    <- setNames(tags_all$n_members, tags_all$tag)
-
-# ---------------------------------------------------------
-# 3. One function that runs a taxonomic level
-# ---------------------------------------------------------
-run_level <- function(count_table, label) {
-  cnt <- as.matrix(count_table)
-  cnt <- cnt[intersect(rownames(cnt), rownames(meta_all)), , drop = FALSE]
-  cnt <- cnt[rowSums(cnt) > 0, , drop = FALSE]
-  Y   <- make_Y(cnt[, colMeans(cnt > 0) >= 0.10, drop = FALSE])   # 10% prevalence filter
-
-  ids  <- Reduce(intersect, list(rownames(G_all), rownames(Y), rownames(meta_all)))
-  Z_df <- meta_all[ids, c("demographic_age", "anthropometric_bmi", "antibiotics_collapsed",
-                          "PC1", "PC2", "PC3", "general_site")]
-  ok   <- complete.cases(Z_df); ids <- ids[ok]; Z_df <- Z_df[ok, ]
-  cat("\n=====", label, "| people:", length(ids), "| SNPs:", ncol(G_all),
-      "| taxa:", ncol(Y), "| tests:", ncol(G_all) * ncol(Y), "=====\n")
-
-  res <- fl_full(as.matrix(G_all[ids, ]), as.matrix(Y[ids, ]), make_Z(Z_df),
-                 factor(Z_df$general_site))
-  res$cluster      <- snp2tag[res$snp]
-  res$cluster_size <- nmem[res$cluster]      # Number of SNPs represented by cluster
-  res$q_BH_snp     <- p.adjust(res$p_param, "BH")                 # over every SNP x taxon test
-
-  best <- res[order(res$p_param), ]
-  best <- best[!duplicated(paste(best$cluster, best$taxon)), ]    # best SNP per cluster x taxon
-  best$q_BH_cluster <- p.adjust(best$p_param, "BH")
-  best <- best[order(best$p_param), ]
-
-  cat("SNPs with no cluster:", sum(is.na(res$cluster)), "(should be 0)\n")
-  cat("All-SNP tests:", nrow(res), "| cluster-level tests:", nrow(best), "\n")
-  cat("p < 0.05:", sum(res$p_param < 0.05), "(expected:", round(0.05 * nrow(res)), ")\n")
-  cat("Smallest p:", signif(min(res$p_param), 3),
-      "| smallest BH q (all SNPs):", signif(min(res$q_BH_snp), 3),
-      "| (clusters):", signif(min(best$q_BH_cluster), 3),
-      "| smallest max-T p:", signif(min(res$p_maxT), 3), "\n\n")
-  print(head(best[, c("cluster", "snp", "cluster_size", "taxon", "beta", "se",
-                      "p_param", "p_perm", "p_maxT", "q_BH_cluster")], 15),
-        row.names = FALSE, digits = 3)
-
-  write.csv(res,  paste0(tolower(label), "_mtdna_FL_allSNPs.csv"),  row.names = FALSE)
-  write.csv(best, paste0(tolower(label), "_mtdna_FL_clusters.csv"), row.names = FALSE)
-  invisible(list(all = res, best = best))
+# One-sample Freedman-Lane scan (Runs 1 and 3): shuffle residuals within site
+fl_single <- function(G, Y, Z, site, sens_idx) {
+  pr <- fl_prep(G, Y, Z); n <- nrow(Y)
+  obs <- fl_t(pr, Y); oa <- abs(obs$t)
+  count <- matrix(0, nrow(oa), ncol(oa)); maxT <- maxT_s <- numeric(N_PERM)
+  for (b in seq_len(N_PERM)) {
+    idx <- seq_len(n)
+    for (s in levels(site)) { w <- which(site == s); idx[w] <- w[sample.int(length(w))] }
+    tt <- abs(fl_t(pr, pr$R[idx, , drop = FALSE])$t)
+    count <- count + (tt >= oa); maxT[b] <- max(tt); maxT_s[b] <- max(tt[, sens_idx, drop = FALSE])
+    if (b %% 100 == 0) cat("  shuffle", b, "of", N_PERM, "\n")
+  }
+  out <- data.frame(snp = rep(colnames(pr$Gr), times = ncol(Y)), taxon = rep(colnames(Y), each = ncol(pr$Gr)),
+                    beta = as.vector(obs$beta), se = as.vector(obs$se), stat = as.vector(obs$t),
+                    n_extreme = as.vector(count), stringsAsFactors = FALSE)
+  out$p_param <- 2 * pt(-abs(out$stat), pr$df)
+  list(out = out, maxT = maxT, maxT_s = maxT_s)
 }
 
+# ======================================================================
+# RUN 1: Agincourt only
+# ======================================================================
+rows1 <- which(site_all == FIRST_SITE)
+G1 <- G0[rows1, , drop = FALSE]
+G1 <- G1[, snp_qc(G1, MIN_CARRIERS, MAF_MIN), drop = FALSE]
+tags1 <- choose_tags(G1); G1t <- G1[, tags1$tag, drop = FALSE]
+prev1 <- colMeans(counts_all[rows1, ] > 0); keep1 <- prev1 >= TAXA_PREV_MIN
+Y1 <- make_Y(counts_all[rows1, keep1, drop = FALSE]); prev1 <- prev1[keep1]
+cat("\nRUN 1:", FIRST_SITE, "n =", length(rows1), "| tag SNPs:", ncol(G1t), "| taxa:", ncol(Y1), "\n")
+r1 <- fl_single(G1t, Y1, make_Z(meta[rows1, covars]), droplevels(site_all[rows1]), prev1 >= PREV_SENS)
+res1 <- finish(r1$out, r1$maxT, r1$maxT_s, N_PERM, 100 * prev1, tags1,
+               paste0("RUN 1 (", LEVEL, "): ", FIRST_SITE), paste0(LEVEL, "_mtdna_run1_agincourt_fw"), G1t)
+
+# ======================================================================
+# RUN 3: all sites pooled, site as fixed effect
+# ======================================================================
+G_all <- G0[, snp_qc(G0, MIN_CARRIERS, MAF_MIN), drop = FALSE]
+tags_all <- choose_tags(G_all); Gt_all <- G_all[, tags_all$tag, drop = FALSE]
+prev3 <- colMeans(counts_all > 0); keep3 <- prev3 >= TAXA_PREV_MIN
+Y3 <- make_Y(counts_all[, keep3, drop = FALSE]); prev3 <- prev3[keep3]
+cat("\nRUN 3: pooled n =", nrow(Y3), "| tag SNPs:", ncol(Gt_all), "| taxa:", ncol(Y3), "\n")
+r3 <- fl_single(Gt_all, Y3, make_Z(meta[, c(covars, "general_site")]), site_all, prev3 >= PREV_SENS)
+res3 <- finish(r3$out, r3$maxT, r3$maxT_s, N_PERM, 100 * prev3, tags_all,
+               paste0("RUN 3 (", LEVEL, "): all sites pooled, site fixed"), paste0(LEVEL, "_mtdna_run3_pooled_fw"), Gt_all)
+
+# ======================================================================
+# RUN 2: each site on its own, then combined (family-wise on the COMBINED statistic)
+# ======================================================================
+preps <- list()
+for (s in levels(site_all)) {
+  rows <- which(site_all == s)
+  Gs <- Gt_all[rows, , drop = FALSE]
+  Gs <- Gs[, snp_qc(Gs, MIN_CARRIERS_SITE, 0), drop = FALSE]
+  if (ncol(Gs) == 0) next
+  ps <- colMeans(counts_all[rows, ] > 0); kt <- ps >= TAXA_PREV_MIN
+  Ys <- make_Y(counts_all[rows, kt, drop = FALSE])
+  preps[[s]] <- fl_prep(Gs, Ys, make_Z(meta[rows, covars]))
+  cat("  ", s, ": n =", length(rows), "| tag SNPs testable:", ncol(preps[[s]]$Gr), "| taxa:", ncol(Ys), "\n")
+}
+snps2  <- unique(unlist(lapply(preps, function(p) colnames(p$Gr))))
+taxa2  <- unique(unlist(lapply(preps, function(p) colnames(p$Y))))
+prev2  <- colMeans(counts_all > 0)[taxa2]                       # pooled prevalence, for the table and 25% check
+sens2  <- prev2 >= PREV_SENS
+
+combine <- function(stats) {                                    # inverse-variance fixed effect across sites
+  z0 <- matrix(0, length(snps2), length(taxa2), dimnames = list(snps2, taxa2))
+  W <- WB <- WB2 <- K <- z0
+  for (st in stats) {
+    rr <- rownames(st$beta); cc <- colnames(st$beta); w <- 1 / st$se^2
+    W[rr, cc] <- W[rr, cc] + w; WB[rr, cc] <- WB[rr, cc] + w * st$beta
+    WB2[rr, cc] <- WB2[rr, cc] + w * st$beta^2; K[rr, cc] <- K[rr, cc] + 1
+  }
+  beta <- WB / W; se <- 1 / sqrt(W); z <- beta / se; z[K < 2] <- NA      # need >= 2 sites
+  list(beta = beta, se = se, z = z, K = K, Q = WB2 - WB^2 / W)
+}
+obs2 <- combine(lapply(preps, function(p) fl_t(p, p$Y)))
+oz   <- abs(obs2$z); oz0 <- ifelse(is.na(oz), -1, oz)
+count2 <- matrix(0, nrow(oz), ncol(oz)); maxT2 <- maxT2s <- numeric(N_PERM)
+for (b in seq_len(N_PERM)) {
+  st <- lapply(preps, function(p) fl_t(p, p$R[sample.int(nrow(p$R)), , drop = FALSE]))   # shuffle within each site
+  zz <- abs(combine(st)$z); zz0 <- ifelse(is.na(zz), -1, zz)
+  count2 <- count2 + (zz0 >= oz0 & !is.na(oz))
+  maxT2[b] <- max(zz0); maxT2s[b] <- max(zz0[, sens2, drop = FALSE])
+  if (b %% 100 == 0) cat("  Run 2 shuffle", b, "of", N_PERM, "\n")
+}
+out2 <- data.frame(snp = rep(snps2, times = length(taxa2)), taxon = rep(taxa2, each = length(snps2)),
+                   beta = as.vector(obs2$beta), se = as.vector(obs2$se), stat = as.vector(obs2$z),
+                   k = as.vector(obs2$K), n_extreme = as.vector(count2), stringsAsFactors = FALSE)
+Qv <- as.vector(obs2$Q); out2$I2 <- round(pmax(0, (Qv - (out2$k - 1)) / Qv), 2)
+out2 <- out2[!is.na(out2$stat), ]
+out2$p_param <- 2 * pnorm(-abs(out2$stat))
+res2 <- finish(out2, maxT2, maxT2s, N_PERM, 100 * prev2, tags_all,
+               paste0("RUN 2 (", LEVEL, "): per-site, combined across sites"), paste0(LEVEL, "_mtdna_run2_meta_fw"))
+
+save(res1, res2, res3, tags1, tags_all, file = paste0(LEVEL, "_mtdna_familywise_results.RData"))
+
 # ---------------------------------------------------------
-# 4. Run both levels
+# HOW TO READ IT
+# p_maxT  : family-wise p -- the headline value (large = could be the best of many by chance)
+# Run 2   : the shuffles are done within each site, the sites are then combined, and the
+#           largest combined |z| in each shuffle gives the family-wise null
+# prevalence_pct : % of people in the run with the taxon detected (not % among carriers)
+# Permutation p cannot go below 1/(N_PERM + 1)
 # ---------------------------------------------------------
-out_species <- run_level(species_t_all, "Species")
-out_genus   <- run_level(genus_t_all,   "Genus")
