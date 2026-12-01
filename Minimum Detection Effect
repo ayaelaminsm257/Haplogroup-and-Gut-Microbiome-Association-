@@ -1,0 +1,67 @@
+# =====================================================================
+# Power for haplogroup vs L0 (species), all sites with site as a fixed effect
+#   1. Smallest effect detectable with 80% power (median across taxa), at p < 0.05 and at the Bonferroni threshold
+#   2. Share of taxa with >= 80% power to detect a 2-fold effect (1 log2 unit)
+#   3. Sample size needed to detect 1.1- to 2-fold changes
+# =====================================================================
+FILE_ALL <- "maaslin_species_site_fixed_refL0/all_results.tsv"
+
+effect_of_interest <- 1                          # log2 units (1 = 2-fold)
+POWER_TARGET       <- 0.80
+ALPHA              <- 0.05
+FOLDS              <- c(1.1, 1.2, 1.3, 1.5, 2)
+
+# parameters in the model: intercept + 3 haplogroup + age + BMI + 2 antibiotic + 5 site dummies = 13
+N_PARAMS_ALL <- 13
+
+haplogroup_power <- function(file, n_params, label) {
+  res <- read.table(file, header = TRUE, sep = "\t")
+  hap <- res[res$metadata == "Haplogroup_group", ]
+  n_tests      <- nrow(hap)
+  alpha_strict <- ALPHA / n_tests                      # Bonferroni over every haplogroup test
+  hap$df <- hap$N - n_params
+
+  power_at <- function(delta, se, df, alpha) {
+    crit <- qt(1 - alpha / 2, df); ncp <- delta / se
+    1 - pt(crit, df, ncp) + pt(-crit, df, ncp)
+  }
+  mde <- function(se, df, alpha) (qt(1 - alpha / 2, df) + qt(POWER_TARGET, df)) * se
+
+  hap$power_raw    <- power_at(effect_of_interest, hap$stderr, hap$df, ALPHA)
+  hap$power_strict <- power_at(effect_of_interest, hap$stderr, hap$df, alpha_strict)
+  hap$mde_raw      <- mde(hap$stderr, hap$df, ALPHA)
+  hap$mde_strict   <- mde(hap$stderr, hap$df, alpha_strict)
+
+  cat("\n=====", label, "=====\n")
+  cat("Haplogroup tests:", n_tests, "| Bonferroni threshold:", signif(alpha_strict, 3), "\n")
+  cat("Smallest effect detectable with", POWER_TARGET * 100, "% power, median across taxa:\n")
+  cat("  at p < 0.05            :", round(median(hap$mde_raw), 2), "log2 (",
+      round(2^median(hap$mde_raw), 2), "-fold)\n")
+  cat("  at Bonferroni threshold:", round(median(hap$mde_strict), 2), "log2 (",
+      round(2^median(hap$mde_strict), 2), "-fold)\n")
+  cat("Share of taxa with >=", POWER_TARGET * 100, "% power to detect a 2-fold effect:\n")
+  cat("  at p < 0.05            :", round(mean(hap$power_raw >= POWER_TARGET), 3), "\n")
+  cat("  at Bonferroni threshold:", round(mean(hap$power_strict >= POWER_TARGET), 3), "\n")
+  invisible(hap)
+}
+
+sample_size_needed <- function(hap, label) {
+  se_now  <- median(hap$stderr)
+  n_now   <- median(hap$N)
+  n_tests <- nrow(hap)
+  need_n <- function(fold, alpha) {
+    z       <- qnorm(1 - alpha / 2) + qnorm(POWER_TARGET)
+    se_need <- log2(fold) / z
+    ceiling(n_now * (se_now / se_need)^2)             # assumes SE shrinks with 1/sqrt(n)
+  }
+  out <- data.frame(fold_change  = FOLDS,
+                    n_p05        = sapply(FOLDS, need_n, alpha = ALPHA),
+                    n_bonferroni = sapply(FOLDS, need_n, alpha = ALPHA / n_tests))
+  cat("\n=== Sample size needed:", label, "===\n")
+  cat("Current: median N =", n_now, "| median SE =", round(se_now, 3), "\n")
+  print(out, row.names = FALSE)
+  invisible(out)
+}
+
+pow_all <- haplogroup_power(FILE_ALL, N_PARAMS_ALL, "All sites (site fixed)")
+sample_size_needed(pow_all, "All sites (site fixed)")
