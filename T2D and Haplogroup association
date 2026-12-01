@@ -1,8 +1,21 @@
+# =====================================================================
+# Type 2 diabetes (T2D): gut microbiome and haplogroup
+#   1. T2D definition (composite): recorded diabetes status OR fasting glucose > 7 mmol/L OR random glucose
+#      > 11.1 mmol/L OR diabetes medication. Controls = none of these. Everyone has a T2D/No status.
+#   2. Species AND genus abundance vs T2D with MaAsLin2 (TSS, LOG, LM), site as a fixed effect.
+#        Model: abundance ~ T2D + haplogroup + age + BMI + antibiotic use + site
+#        (state exactly these covariates in the Methods)
+#        Treatment is NOT a covariate: it exists only in cases (every control is untreated), so it is
+#        collinear with T2D status and lies on the pathway from T2D to the microbiome.
+#      (b) Treated and untreated cases are each compared with controls (descriptive: treatment is
+#        confounded with disease duration and severity; drug type is not recorded).
+#   3. Haplogroup vs T2D: logistic regression (T2D ~ haplogroup + age + BMI + site), likelihood-ratio test.
+# BH is applied across taxa within each contrast (T2D; treated; untreated).
+# =====================================================================
 library(Maaslin2)
 
 # ---------------------------------------------------------
-# 1. T2D definition: recorded status + glucose + medication
-
+# 1. T2D definition (same composite as "mtSNP and T2D")
 d <- All_with_haplogroup
 
 status_yes  <- with(d, !is.na(card_diabetes_status)    & card_diabetes_status == "Yes")
@@ -11,86 +24,84 @@ glucose_yes <- with(d, (lab_fasting_confirmed == "Yes" & !is.na(lab_glucose) & l
                        (lab_fasting_confirmed == "No"  & !is.na(lab_glucose) & lab_glucose > 11.1))
 glucose_yes[is.na(glucose_yes)] <- FALSE
 
-# Count how many of the three criteria each person meets
-d$n_criteria <- status_yes + glucose_yes + med_yes     # 0, 1, 2 or 3
-table(d$n_criteria)
+d$n_criteria <- status_yes + glucose_yes + med_yes
+cat("Number of T2D criteria met (0 = control):\n"); print(table(d$n_criteria))
 
-# T2D = at least 2 criteria; controls = none; exactly 1 = unclear, left out
-d$T2D <- ifelse(d$n_criteria >= 2, "T2D",
-         ifelse(d$n_criteria == 0, "No", NA))
-
-table(d$T2D, useNA = "always")
-
-# Treatment groups
-d$T2D_group <- ifelse(d$T2D == "No", "Control",
-                ifelse(med_yes, "T2D_treated", "T2D_untreated"))
+d$T2D       <- ifelse(d$n_criteria >= 1, "T2D", "No")
+d$T2D_group <- ifelse(d$T2D == "No", "Control", ifelse(med_yes, "T2D_treated", "T2D_untreated"))
 d$on_treatment <- ifelse(med_yes, "Yes", "No")
+cat("\nT2D in the full file:\n"); print(table(d$T2D, useNA = "always"))
 
 # ---------------------------------------------------------
-# 2. Attach to the analysis metadata and COUNT who is in it
+# 2. Attach T2D to an analysis metadata table
+attach_t2d <- function(meta) {
+  m <- match(rownames(meta), d$general_sample_id)
+  meta$T2D       <- d$T2D[m]
+  meta$T2D_group <- d$T2D_group[m]
+  meta$general_site <- factor(meta$general_site)
+  meta
+}
+meta_sp <- attach_t2d(maaslin_metadata_filtered)
+meta_gn <- attach_t2d(maaslin_genus_metadata_filtered)
+ref_site <- names(which.max(table(meta_sp$general_site)))
 
-meta <- maaslin_metadata_filtered
-m    <- match(rownames(meta), d$general_sample_id)
-meta$T2D          <- d$T2D[m]
-meta$T2D_group    <- d$T2D_group[m]
-meta$on_treatment <- d$on_treatment[m]
-meta$general_site <- factor(meta$general_site)
-ref_site <- names(which.max(table(meta$general_site)))
-
-keep <- !is.na(meta$T2D)
+keep <- !is.na(meta_sp$T2D)
 cat("\nPeople in analysis:", sum(keep), "\n")
-print(table(meta$T2D[keep]))                 # use THESE numbers in your Methods
-print(table(meta$T2D_group[keep]))
-print(table(site = meta$general_site[keep], T2D = meta$T2D[keep]))
+print(table(meta_sp$T2D[keep]))          # use THESE numbers in the Methods and Results
+print(table(meta_sp$T2D_group[keep]))
+print(table(site = meta_sp$general_site[keep], T2D = meta_sp$T2D[keep]))
 
 # ---------------------------------------------------------
-# 3. MaAsLin2 helper (site fixed; BH recomputed on the term of interest)
-
-run_term <- function(extra_fixed, refs, term, out) {
-  Maaslin2(input_data = species_filtered[keep, ], input_metadata = meta[keep, ],
+# 3. MaAsLin2 helper (site fixed; BH over taxa within each contrast of the term of interest)
+run_term <- function(counts, meta, extra_fixed, refs, term, out) {
+  ids <- rownames(meta)[!is.na(meta$T2D)]
+  ids <- intersect(ids, rownames(counts))                 # align by name, not by row position
+  Maaslin2(input_data = counts[ids, , drop = FALSE], input_metadata = meta[ids, ],
            output = out,
            fixed_effects = c(extra_fixed, "Haplogroup_group", "demographic_age",
                              "anthropometric_bmi", "antibiotics_collapsed", "general_site"),
            reference = c(refs, "Haplogroup_group,L0", "antibiotics_collapsed,Never",
                          paste0("general_site,", ref_site)),
-           normalization = "TSS", transform = "LOG", analysis_method = "LM")
+           normalization = "TSS", transform = "LOG", analysis_method = "LM",
+           min_prevalence = 0, min_abundance = 0, plot_heatmap = FALSE, plot_scatter = FALSE)
   res <- read.table(file.path(out, "all_results.tsv"), header = TRUE, sep = "\t")
   r   <- res[res$metadata == term, ]
-  r$q_BH <- ave(r$pval, r$value, FUN = function(p) p.adjust(p, "BH"))  # BH within each contrast
+  r$q_BH <- ave(r$pval, r$value, FUN = function(p) p.adjust(p, "BH"))
+  r$fold <- 2^r$coef
   r <- r[order(r$pval), ]
   for (v in unique(r$value)) {
     s <- r[r$value == v, ]
     cat("\n", out, "|", term, v, "| taxa:", nrow(s), "| p<0.05:", sum(s$pval < 0.05),
         "| q<0.05:", sum(s$q_BH < 0.05), "\n")
-    print(head(s[, c("feature", "coef", "stderr", "pval", "q_BH", "N", "N.not.0")], 10),
+    print(head(s[, c("feature", "coef", "fold", "stderr", "pval", "q_BH", "N", "N.not.0")], 10),
           row.names = FALSE, digits = 3)
   }
   write.csv(r, paste0(out, "_", term, ".csv"), row.names = FALSE)
   invisible(r)
 }
 
-# (main) T2D vs controls
-res_t2d <- run_term("T2D", "T2D,No", "T2D", "maaslin_T2D_species_sitefixed")
+for (lv in c("species", "genus")) {
+  counts <- if (lv == "species") species_filtered else genus_filtered
+  meta   <- if (lv == "species") meta_sp else meta_gn
 
-# (a) adjusted for diabetes treatment
-res_adj <- run_term(c("T2D", "on_treatment"), c("T2D,No", "on_treatment,No"),
-                    "T2D", "maaslin_T2D_adj_treatment_sitefixed")
+  # main: T2D vs controls
+  res_t2d <- run_term(counts, meta, "T2D", "T2D,No", "T2D", paste0("maaslin_T2D_", lv, "_sitefixed"))
 
-# (b) treated and untreated cases, each against controls
-res_grp <- run_term("T2D_group", "T2D_group,Control", "T2D_group",
-                    "maaslin_T2D_group_sitefixed")
+  # (b) treated and untreated cases, each against controls
+  res_grp <- run_term(counts, meta, "T2D_group", "T2D_group,Control", "T2D_group",
+                      paste0("maaslin_T2D_group_", lv, "_sitefixed"))
+}
 
 # ---------------------------------------------------------
-# 4. Haplogroup vs T2D: logistic regression (site fixed)
-
-lg <- meta[keep, ]
+# 3. Haplogroup vs T2D: logistic regression (site fixed)
+lg <- meta_sp[!is.na(meta_sp$T2D), ]
 lg$T2D01 <- as.numeric(lg$T2D == "T2D")
 lg$Haplogroup_group <- relevel(factor(lg$Haplogroup_group), ref = "L0")
 lg <- lg[complete.cases(lg[, c("T2D01", "Haplogroup_group", "demographic_age",
                                "anthropometric_bmi", "general_site")]), ]
 
 fit0 <- glm(T2D01 ~ demographic_age + anthropometric_bmi + general_site,                     # no haplogroup
-            family = binomial, data = lg)                            
+            family = binomial, data = lg)
 fit  <- glm(T2D01 ~ Haplogroup_group + demographic_age + anthropometric_bmi + general_site,  # haplogroup included
             family = binomial, data = lg)
 
@@ -101,4 +112,5 @@ tab <- data.frame(term = rownames(cf)[hap_rows], OR = exp(cf[hap_rows, 1]),
                   low = ci[hap_rows, 1], high = ci[hap_rows, 2], p = cf[hap_rows, 4])
 print(tab, row.names = FALSE, digits = 3)
 cat("\nOverall haplogroup effect (likelihood-ratio test): p =",
-    signif(anova(fit0, fit, test = "Chisq")[2, "Pr(>Chi)"], 3), "\n")  # asks whether adding haplogroup improves the model more than chance would
+    signif(anova(fit0, fit, test = "Chisq")[2, "Pr(>Chi)"], 3), "\n")
+write.csv(tab, "t2d_haplogroup_logistic.csv", row.names = FALSE)
